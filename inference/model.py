@@ -9,11 +9,15 @@ import torch.distributed as dist
 
 from kernel import act_quant, weight_dequant, fp8_gemm
 
-
+# 并行度
 world_size = 1
+# 当前进程在全局索引值
 rank = 0
+# 块大小，定义每一个进程要处理的数据量
 block_size = 128
+# bf16占用两个字节
 gemm_impl: Literal["bf16", "fp8"] = "bf16"
+# naive是原生模式，absorb是吸收模型，默认吸收模式
 attn_impl: Literal["naive", "absorb"] = "absorb"
 
 @dataclass
@@ -51,32 +55,59 @@ class ModelArgs:
         beta_slow (int): Slow beta correction factor.
         mscale (float): Scaling factor for extended attention.
     """
+    # 每个请求要处理的对话批次，默认是8
     max_batch_size: int = 8
+    # 对话能生成的最大token数量，默认16384
     max_seq_len: int = 4096 * 4
+    # 默认数据类型 bf16
     dtype: Literal["bf16", "fp8"] = "bf16"
+    # 默认词典大小 102400的单词
     vocab_size: int = 102400
+    # 输出维度 2048
     dim: int = 2048
+    # 内部维度10944
     inter_dim: int = 10944
+    # moe(多专家模式)内部维度1408
     moe_inter_dim: int = 1408
+    # 默认27层 mha神经网络
     n_layers: int = 27
+    # 在27层mha中，只有第一层mha用全连接层
     n_dense_layers: int = 1
+    # mha默认用16个注意力头
     n_heads: int = 16
     # moe
+    # 多专家模式默认64个局部专家网络
     n_routed_experts: int = 64
+    # 两个共享专家网络
     n_shared_experts: int = 2
+    # 64的局部专家中只激活6个
     n_activated_experts: int = 6
+    # 64个专家网络一个专家组
     n_expert_groups: int = 1
     n_limited_groups: int = 1
+    # 激活函数选择softmax,目的是把输出结果概率化
     score_func: Literal["softmax", "sigmoid"] = "softmax"
+    # 路径缩放因子，默认1
     route_scale: float = 1.
     # mla
+    # mla 表示对矩阵进行降秩分解，举例，3072 * 3072的矩阵可以分解为 3072 * 512 @ 512 * 3072 这两个矩阵相乘
+    # 这样做会丢失一部分信息，但极大的缩小了参数的数量，2个3072*512矩阵只是原来3072*3072矩阵参数的1/3
+    # query权重矩阵的降秩矩阵的中间维度，
+    # 比如query原本的维度是3072*3072，现在降秩分解成 3072*n @ n*3072,这个n就是q_lora_rank
+    # 如果是0，表示不对query权重矩阵进行降秩
     q_lora_rank: int = 0
+    # k,v矩阵的降秩矩阵的中间维度，默认512
     kv_lora_rank: int = 512
+    # nope表示与位置无关的维度 no position embedding，默认128
     qk_nope_head_dim: int = 128
+    # rope表示旋转位置编码，rotary position embedding, 默认64
     qk_rope_head_dim: int = 64
+    # value的输出维度，默认128
     v_head_dim: int = 128
     # yarn
+    # 原始的对话长度，默认4096
     original_seq_len: int = 4096
+    # 旋转位置编码需要的参数
     rope_theta: float = 10000.0
     rope_factor: float = 40
     beta_fast: int = 32
@@ -84,6 +115,7 @@ class ModelArgs:
     mscale: float = 1.
 
 
+# embedding模型，目的是把character转换成embedding向量
 class ParallelEmbedding(nn.Module):
     """
     Embedding layer with parallelism support across distributed processes.
@@ -94,12 +126,19 @@ class ParallelEmbedding(nn.Module):
     """
     def __init__(self, vocab_size: int, dim: int):
         super().__init__()
+        # 词典大小，默认102400
         self.vocab_size = vocab_size
+        # embedding向量大小，默认2048，所以整个embedding矩阵是 102400*2048，大约20亿个数据
         self.dim = dim
+        # 词典大小可以被并行度整除
         assert vocab_size % world_size == 0, f"Vocabulary size must be divisible by world size (world_size={world_size})"
+        # 当前进程负责一部分词典
         self.part_vocab_size = (vocab_size // world_size)
+        # 当前进程负责的词典的起始偏移量offset
         self.vocab_start_idx = rank * self.part_vocab_size
+        # 当前进程负责的词典的结束偏移量
         self.vocab_end_idx = self.vocab_start_idx + self.part_vocab_size
+        # 初始化embedding, 如果world_size为8，那么每个进程负责初始化 256*2048
         self.weight = nn.Parameter(torch.empty(self.part_vocab_size, self.dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -115,17 +154,26 @@ class ParallelEmbedding(nn.Module):
         Raises:
             ValueError: If `world_size` is not defined.
         """
+        # 并行度大于1
         if world_size > 1:
+            # 设置mask向量，如果不在起始偏移量和结束偏移量之间的元素，都是true, 否则false
+            # 比如 x为 [50,25,71,48], vocab_start_idx=50,vocab_end_idx=100, 则mask为[false,false,true,false]
             mask = (x < self.vocab_start_idx) | (x >= self.vocab_end_idx)
+            # x 从全局索引映射到局部索引，比如x 是[50,25,71,48], vocab_start_idx是50，结果就是[0,-25,21,-2]
             x = x - self.vocab_start_idx
+            # 掩码为true的地方都置为0，防止x的索引越界，这样x 变成了[0,0,21,0]
             x[mask] = 0
+        # 对x中不等于0的部分做embedding处理，得到y
         y = F.embedding(x, self.weight)
         if world_size > 1:
+            # 对y做掩码处理,清理无效输出，把embed_0修改成0
             y[mask] = 0
+            # 把y做求和归约，这样每个gpu都有完整y
             dist.all_reduce(y)
+        # 返回embedding向量y
         return y
 
-
+# 线性层
 def linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
     """
     Applies a linear transformation to the incoming data: y = xA^T + b.
@@ -148,11 +196,14 @@ def linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] =
         - If `gemm_impl == "bf16"`, dequantization and a `bf16` GEMM operation are applied.
         - For other cases, the function applies quantization to `x` and uses `fp8_gemm` for computation.
     """
+    # 如果单个元素的字节数大于1，表示不是bf8,正常初始化
     if weight.element_size() > 1:
         return F.linear(x, weight, bias)
+    # 如果元素类型是bf16，先通过weight_dequant解压缩成float32,再初始化
     elif gemm_impl == "bf16":
         weight = weight_dequant(weight, weight.scale)
         return F.linear(x, weight, bias)
+    # 先通过 act_quant 压缩，再通过fp8_gemm 进行矩阵乘法运算，这是对float这种默认64位数据的优化算法
     else:
         x, scale = act_quant(x, block_size)
         y = fp8_gemm(x, scale, weight, weight.scale)
@@ -175,18 +226,25 @@ class Linear(nn.Module):
 
     def __init__(self, in_features: int, out_features: int, bias: bool = False, dtype = None):
         super().__init__()
+        # in_features 输入维度
         self.in_features = in_features
+        # out_features 输出维度
         self.out_features = out_features
+        # 初始化权重矩阵，因为惯例算法是 x @ w^T, 所以权重矩阵是 （输出维度，输入维度），转置后才是 （输入维度，输出维度）
         self.weight = nn.Parameter(torch.empty(out_features, in_features, dtype=dtype or Linear.dtype))
+        # 如果元素的大小只有一个字节，就要进行缩放，定义缩放因子矩阵
         if self.weight.element_size() == 1:
             scale_out_features = (out_features + block_size - 1) // block_size
             scale_in_features = (in_features + block_size - 1) // block_size
             self.weight.scale = self.scale = nn.Parameter(torch.empty(scale_out_features, scale_in_features, dtype=torch.float32))
         else:
+            # 否则不需要缩放因子
             self.register_parameter("scale", None)
         if bias:
+            # 如果有偏移量，则需要保存偏移量
             self.bias = nn.Parameter(torch.empty(out_features))
         else:
+            # 否则不需要
             self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -199,9 +257,12 @@ class Linear(nn.Module):
         Returns:
             torch.Tensor: Transformed tensor after linear computation.
         """
+        # 计算公式 x @ w^T + bias
         return linear(x, self.weight, self.bias)
 
 
+# 这个也是线性层，与ParallelLinear的区别是它可以执行在多gpu上，按输出维度进行了分割
+# ColumnParallel 表示按列维度分割，列维度就是输出维度
 class ColumnParallelLinear(Linear):
     """
     Linear layer with column parallelism, splitting output features across distributed processes.
@@ -227,10 +288,15 @@ class ColumnParallelLinear(Linear):
         Returns:
             torch.Tensor: Transformed tensor with column-parallel computation.
         """
+        # x 如果是[2048,2048], in_feature是2048，out_feature是3072，world_size比如是8
+        # 则 [2048,2048] @ [2048, 3072/8] = [2048,384]
         y = linear(x, self.weight, self.bias)
         return y
 
-
+# RowParallelLinear 和 ColumnParallelLinear组合起来用，RowParallelLinear是按照输入维度做并行度分割
+# 比如 in_feature是3072，out_feature是2048，并行度是8，则初始化的权重矩阵就是 (3072/8,2048)，即（384，2048）
+# 上文中从 ColumnParallelLinear 得到的输出结果正好是 [2048,384] ，在和 [384,2048] 做矩阵乘法，得出结果是 [2048,2048]
+# 最后做all_reduce规约，把各个gpu上的y按元素相加后广播，得出完整的y
 class RowParallelLinear(Linear):
     """
     Linear layer with row parallelism, splitting input features across distributed processes.
@@ -258,12 +324,15 @@ class RowParallelLinear(Linear):
         """
         y = linear(x, self.weight)
         if world_size > 1:
+            # 这里要做规约处理，就是按元素相加，然后广播到所有gpu上
             dist.all_reduce(y)
         if self.bias is not None:
             y += self.bias
         return y
 
 
+# 均方根归一化，先计算张量X的均方根，然后用X每个元素除以这个均方根
+# eps是个极小值 x^ = x/(rms(x)+eps)
 class RMSNorm(nn.Module):
     """
     Root Mean Square Layer Normalization (RMSNorm).
@@ -276,6 +345,7 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.dim = dim
         self.eps = eps
+        # 创造一个形状是dim,所有元素全是浮点数的张量
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor):
@@ -288,9 +358,10 @@ class RMSNorm(nn.Module):
         Returns:
             torch.Tensor: Normalized tensor with the same shape as input.
         """
+        # x^ = x/(rms(x)+eps)，（self.dim） 是需要归一化的维度
         return F.rms_norm(x, (self.dim,), self.weight, self.eps)
 
-
+#用于预先计算旋转位置编码的负数频率，cis = cos + i*sin
 def precompute_freqs_cis(args: ModelArgs) -> torch.Tensor:
     """
     Precomputes frequency-based complex exponential values for rotary positional embeddings.
@@ -301,11 +372,17 @@ def precompute_freqs_cis(args: ModelArgs) -> torch.Tensor:
     Returns:
         torch.Tensor: Precomputed complex exponential values for positional embeddings.
     """
+    # 旋转位置编码的维度，默认64
     dim = args.qk_rope_head_dim
+    # 对话生成的token数量，默认16384
     seqlen = args.max_seq_len
+    # 默认32
     beta_fast = args.beta_fast
+    # 默认1
     beta_slow = args.beta_slow
+    # 选择位置编码的base参数，默认10000
     base = args.rope_theta
+    # 默认 40
     factor = args.rope_factor
 
     def find_correction_dim(num_rotations, dim, base, max_seq_len):
@@ -321,8 +398,11 @@ def precompute_freqs_cis(args: ModelArgs) -> torch.Tensor:
         Returns:
             float: The correction dimension based on the input parameters.
         """
+        #  对num_rotations计算编码： 64 * log(4096/(num_rotations * 2 * pi))/ (2 * log(10000))
+        # 作用是让最后一个位置max_seq_len 恰好旋转 num_rotations圈
         return dim * math.log(max_seq_len / (num_rotations * 2 * math.pi)) / (2 * math.log(base))
 
+    # 获取插值的上下界
     def find_correction_range(low_rot, high_rot, dim, base, max_seq_len):
         """
         Computes the range of correction dimensions for rotary positional embeddings.
@@ -337,10 +417,13 @@ def precompute_freqs_cis(args: ModelArgs) -> torch.Tensor:
         Returns:
             Tuple[int, int]: The range of correction dimensions (low, high), clamped to valid indices.
         """
+        # low_rot 最低期望旋转圈数，high_rot是最高期望旋转圈数
+        # 计算的low, high决定了位置编码的插值范围
         low = math.floor(find_correction_dim(low_rot, dim, base, max_seq_len))
         high = math.ceil(find_correction_dim(high_rot, dim, base, max_seq_len))
         return max(low, 0), min(high, dim-1)
 
+    # 在插值的上下界算出 cis = cos + i*sin
     def linear_ramp_factor(min, max, dim):
         """
         Computes a linear ramp function used to smooth values between a minimum and maximum range.
@@ -356,18 +439,34 @@ def precompute_freqs_cis(args: ModelArgs) -> torch.Tensor:
         """
         if min == max:
             max += 0.001
+        # 首先计算一个张量 (i-min)/(max-min)
         linear_func = (torch.arange(dim, dtype=torch.float32) - min) / (max - min)
+        # 把这个张量限制到 0-1之间 （clamp），小于0的等于0，大于1的等于1
         ramp_func = torch.clamp(linear_func, 0, 1)
         return ramp_func
-
+    # 这个是最关键的一步，生成频率向量
+    # freqs = 1.0 / (10000 ^ 2i/dim) ,i 取 0 到 dim/2
+    # 取倒数的原因，是让频率越大，旋转越慢，不取倒数的话，频率越大，旋转会越快
     freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+    # 如果对话序列长度超过原始默认长度，比如16384>4096,则需要进行修正
     if seqlen > args.original_seq_len:
+        # beta_fast 高频修正因子，表示旋转的快，low_rotate = origin_seq_length/ beta_fast
+        # beta_slow 低频修正因子，表示选择的慢, high_rotate = origin_seq_length/ beta_slow
+        # 最后计算出位置编码的插值上下界
         low, high = find_correction_range(beta_fast, beta_slow, dim, base, args.original_seq_len)
+        # linear_ramp_factor(low, high, dim // 2) 调用自身计算出 cis= cos +i*sin
+        # 1 - cis 得出一个递减平滑权重向量
         smooth = 1 - linear_ramp_factor(low, high, dim // 2)
+        # 1-smooth 就是上一步计算出的linear_ramp_factor,factor默认40
+        # freqs/40 * linear_ramp_factor 是缩放频率 ，freqs * (1-linear_ramp_factor)是原始频率，这是一个插值函数
+        # 这里的数学是真绕啊，如果smooth 等于1 就用原始频率，等于0就用缩放频率
         freqs = freqs / factor * (1 - smooth) + freqs * smooth
-
+    # 生成seqlen序列
     t = torch.arange(seqlen)
+    # 让seqlen 序列的每个元素i与freqs[i]相乘，得出新的freqs
     freqs = torch.outer(t, freqs)
+    # 把freqs转换成极坐标形式，freqs可以看成是angle,torch.ones_like(freqs)是复数的模abs
+    # 最终结果就是 abs*(cos(angle)+i*sin(angle))
     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
     return freqs_cis
 
@@ -383,13 +482,22 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Tensor with rotary embeddings applied.
     """
+    # x的数据类型
     dtype = x.dtype
+    # 把将最后一个维度按每 2 个实数元素组合成一个复数
+    # x.float() 转成float32精度
+    # view (*x.shape[:-1], -1, 2) 保持x 的前面维度不变，最后一个维度两两组合，比如（8，4096，3072）会变成（8，4096，1536，2）
+    # view_as_complex 把最后一个维度的2个元素变成复数的实部和虚部，整个 x成了（8，4096，1536）每个元素是一个复数
     x = torch.view_as_complex(x.float().view(*x.shape[:-1], -1, 2))
+    # freqs_cis是计算出的旋转位置编码张量，原本是（seq_len, dim/2）seq_len 和 x的第一个维度相同，即（4096，1536）
+    # view 之后变成（1，4096，1，1536）
     freqs_cis = freqs_cis.view(1, x.size(1), 1, x.size(-1))
+    # 逐元素复数相乘，flatten(3)是指从第三个维度开始，与后面的维度进行合并，比如 最后两个维度是（128，2），会合并成256
     y = torch.view_as_real(x * freqs_cis).flatten(3)
     return y.to(dtype)
 
 
+# 多头隐藏注意力层
 class MLA(nn.Module):
     """
     Multi-Head Latent Attention (MLA) Layer.

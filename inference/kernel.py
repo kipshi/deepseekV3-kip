@@ -193,28 +193,48 @@ def fp8_gemm_kernel(a_ptr, b_ptr, c_ptr,
     pid_m = tl.program_id(axis=0)
     # 当前线程块的列索引
     pid_n = tl.program_id(axis=1)
-
+    # K 是A的列维度和B的行维度，是中间维度
+    # k 是K按照block_size 分割之后需要的线程数，比如K是1024，block_size_k是64，则k 为16
     k = tl.cdiv(K, BLOCK_SIZE_K)
+    # 当前线程在M(行维度)上的偏移值，%M是为了让偏移量不越界
     offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+    # 当前线程在N(列维度)上的偏移值
     offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    # offs_k 是从0 到 block_size的一维向量
     offs_k = tl.arange(0, BLOCK_SIZE_K)
+    # 找到当前线程要处理的矩阵A的内存偏移量（在gpu显存中）
+    # 矩阵A是内存连续的，a_ptr是矩阵A的起始内存，offs_m[:, None] 是每行的偏移量，K是每一行的元素个数，offs_m[:, None] * K 就是每一行的内存基址
+    # offs_k[None, :] 是列偏移，这个可以这么理解，就是每个线程只处理 block_size * block_size 这么一小块数据，所以偏移就是block_size
+    # 综上，a_ptrs 是矩阵A中要处理元素的偏移量矩阵
     a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+    # 与  a_ptrs类似，这个是要处理的矩阵B的元素的偏移量矩阵
     b_ptrs = b_ptr + offs_n[None, :] * K + offs_k[:, None]
+    # a_s_ptr 指向的是缩放因子的起始位置，a_s_ptr + offs_m * k是矩阵A当前数据块缩放因子的位置
     a_s_ptrs = a_s_ptr + offs_m * k
+    # b_s_ptr + (offs_n // BLOCK_SIZE_K) * k 是矩阵B当前数据块缩放因子的位置
+    # 矩阵B的缩放因子是按N维的列快存储的，所以offs_n // BLOCK_SIZE_K 是找到当前的列块，然后 *k是找到当前的位置
     b_s_ptrs = b_s_ptr + (offs_n // BLOCK_SIZE_K) * k
-
+    # 初始化累加器，是一个（BLOCK_SIZE_M，BLOCK_SIZE_N）的零张量
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for i in range(k):
+        # 把要处理的矩阵A的数据块加载到 a
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - i * BLOCK_SIZE_K, other=0.0)
+        # 把要处理的矩阵B的数据块加载到 b
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - i * BLOCK_SIZE_K, other=0.0)
+        # 加载矩阵A的缩放因子到a_s
         a_s = tl.load(a_s_ptrs)
+        # 加载矩阵B的缩放因子到b_s
         b_s = tl.load(b_s_ptrs)
+        # tl.dot(a, b) 是 a @ b，然后 * a_s[:, None] * b_s[None, :] 乘以各自的缩放因子，得出的结果累加到accumulator
         accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        # 换到下一个块，因为根据矩阵乘法，矩阵A的m列所有元素 @ 矩阵B的n行所有元素，才能得到矩阵c 在（m,n）处的值
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K
         a_s_ptrs += 1
         b_s_ptrs += 1
+    # 转换accumulator的元素类型，生成矩阵c
     c = accumulator.to(c_ptr.dtype.element_ty)
+    # 把c的所有元素load 到c_ptrs的对应位置上
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
@@ -222,6 +242,7 @@ def fp8_gemm_kernel(a_ptr, b_ptr, c_ptr,
     tl.store(c_ptrs, c, mask=mask)
 
 
+# 计算 a和b 的矩阵乘法
 def fp8_gemm(a: torch.Tensor, a_s: torch.Tensor, b: torch.Tensor, b_s: torch.Tensor):
     """
     Perform a matrix multiplication using FP8 precision.
@@ -235,12 +256,21 @@ def fp8_gemm(a: torch.Tensor, a_s: torch.Tensor, b: torch.Tensor, b_s: torch.Ten
     Returns:
         torch.Tensor: The result of the matrix multiplication.
     """
+    # 要求a内存连续
     assert a.is_contiguous() and b.is_contiguous(), 'Input tensors must be contiguous'
+    # 要求b内存连续
     assert a_s.is_contiguous() and b_s.is_contiguous(), 'Scaling factor tensors must be contiguous'
+    # K是矩阵a的列维度值
     K = a.size(-1)
+    # M是矩阵a的行维度值，a.numel()是a的元素个数,除以列维度就是行维度
     M = a.numel() // K
+    # N是矩阵b的行维度值
     N = b.size(0)
+    # 初始化一个空矩阵C,前面的维度都和a相同，最后的列维度和b相同
     c = a.new_empty(*a.size()[:-1], N, dtype=torch.get_default_dtype())
+    # 计算数据块的网格数量
     grid = lambda META: (triton.cdiv(M, META['BLOCK_SIZE_M']), triton.cdiv(N, META['BLOCK_SIZE_N']))
+    # 调用fp8_gemm_kernel进行按块累加计算
     fp8_gemm_kernel[grid](a, b, c, a_s, b_s, M, N, K)
+    # 最后得出 a @ b的结果c,效果和pytorch.matmul相同，只是性能会高很多
     return c
