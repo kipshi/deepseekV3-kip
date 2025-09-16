@@ -550,7 +550,7 @@ class MLA(nn.Module):
         self.wkv_a = Linear(self.dim, self.kv_lora_rank + self.qk_rope_head_dim)
         # 初始化均方根归一化层, 输入输出均为512
         self.kv_norm = RMSNorm(self.kv_lora_rank)
-        # 初始化k,v的降秩矩阵B (512,16*(128+64))
+        # 初始化k,v的降秩矩阵B (512,16*(128+128))
         self.wkv_b = ColumnParallelLinear(self.kv_lora_rank, self.n_heads * (self.qk_nope_head_dim + self.v_head_dim))
         # 输出的线性层，（16*128,2048）
         self.wo = RowParallelLinear(self.n_heads * self.v_head_dim, self.dim)
@@ -613,17 +613,17 @@ class MLA(nn.Module):
         if attn_impl == "naive":
             # q_nope,q_pe 在最后一个维度做cat ,结果还是(8,1,16,128+64)
             q = torch.cat([q_nope, q_pe], dim=-1)
-            # kv (8,1,512)先经过归一化kv_norm，保持（8，1，512），然后经过wkv_b(512，16*(128+64)),最后结果是 (8，1，16*(128+64))
+            # kv (8,1,512)先经过归一化kv_norm，保持（8，1，512），然后经过wkv_b(512，16*(128+128)),最后结果是 (8，1，16*(128+128))
             kv = self.wkv_b(self.kv_norm(kv))
-            # kv 通过view 操作,增加一个维度，由 (8，1，16*(128+64)) ，变成(8,1,16,(128+64))
+            # kv 通过view 操作,增加一个维度，由 (8，1，16*(128+128)) ，变成(8,1,16,(128+128))
             kv = kv.view(bsz, seqlen, self.n_local_heads, self.qk_nope_head_dim + self.v_head_dim)
-            # kv 通过最后一个维度，拆分成k中位置无关的部分 k_nope(8,1,16,128), v(8,1,16,64)
+            # kv 通过最后一个维度，拆分成k中位置无关的部分 k_nope(8,1,16,128), v(8,1,16,128)
             k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             # k_nope (8,1,16,128) 和 k_pe (8,1,1,64) 先广播成(8,1,16,64)，然后合并成k (8,1,16,128+64)
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_local_heads, -1)], dim=-1)
             # 保存k到 k_cache,根据batch_size 和start_pos 定位保存的位置 (8,1,16,128+64)
             self.k_cache[:bsz, start_pos:end_pos] = k
-            # 保存v到 v_cache (8,1,16,64)
+            # 保存v到 v_cache (8,1,16,128)
             self.v_cache[:bsz, start_pos:end_pos] = v
             # 爱因斯坦矩阵加法 q （8，1, 16, 192）,k_cache (8,n,16,128+64) -> (8,1,16,n)
             # 作为128+64作为位置无关和位置编码的embedding,被用来计算相关度
@@ -631,10 +631,10 @@ class MLA(nn.Module):
             # scores  (8,1,16,n) 再乘以softmax_scale
             scores = torch.einsum("bshd,bthd->bsht", q, self.k_cache[:bsz, :end_pos]) * self.softmax_scale
         else:
-            # 如果wkv_b.weight不需要缩放，则直接使用 （16*(128+64),512）,否则通过weight_dequant进行分块缩放，形状不变（16*(192+64),512）
+            # 如果wkv_b.weight不需要缩放，则直接使用 （16*(128+128),512）,否则通过weight_dequant进行分块缩放，形状不变（16*(128+128),512）
             # weight矩阵是（out_feature,in_feature），正好和初始化的传参相反
             wkv_b = self.wkv_b.weight if self.wkv_b.scale is None else weight_dequant(self.wkv_b.weight, self.wkv_b.scale, block_size)
-            # 对wkv_b做view ,变成（16，128+64，512）
+            # 对wkv_b做view ,变成（16，128+128，512）
             wkv_b = wkv_b.view(self.n_local_heads, -1, self.kv_lora_rank)
             # 爱因斯坦矩阵加法 q_nope (8，1, 16, 128) wkv_b[:,:self.qk_nope_head_dim] 对第二个维度做了截断，所以是 (16,128,512)
             # q_nope = (8，1, 16, 128) , (16,128,512) -> (8,1,16,512) 与位置无关的embedding维度被消去了
@@ -652,15 +652,24 @@ class MLA(nn.Module):
             # 区别是naive 模式是把k,v完全计算并保存的，absorb模式把kv降秩后保存，所以节约了gpu显存
             # 在absorb模式下，query先与wkv_b矩阵做乘法，相当于对query做了升秩，然后和做了降秩的kv相乘，效果和naive这种先对kv降秩再升秩的效果是一样的
         if mask is not None:
-            
+            # scores (8,1,16,n) 加上掩码 mask,还是 (8,1,16,n)
             scores += mask.unsqueeze(1)
+        # 对scores的最后一维做softmax概率化，最后一维是 (8,1,16,n)的n,即query序列的当前token与k的每一个token的相关性分数
         scores = scores.softmax(dim=-1, dtype=torch.float32).type_as(x)
         if attn_impl == "naive":
+            # score (8,1,16,n) 和 v_cache (8,n,16,128) 做爱因斯坦加法，得出 x (8,1,16,128), n作为相关性分数被消掉了
             x = torch.einsum("bsht,bthd->bshd", scores, self.v_cache[:bsz, :end_pos])
         else:
+            # score (8,1,16,n) @ kv_cache (8,n,512) -> x (8,1,16,512)
             x = torch.einsum("bsht,btc->bshc", scores, self.kv_cache[:bsz, :end_pos])
+            # wkv_b[:, -self.v_head_dim:] 从 （16，128+128，512）截断得到 （16，128，512）
+            # x (8,1,16,512) @  wkv_b[:, -self.v_head_dim:] (16，128，512）-> (8,1,16,128)
             x = torch.einsum("bshc,hdc->bshd", x, wkv_b[:, -self.v_head_dim:])
+            # naive 和 absorb 最后计算出来都是 (8,1,16,128)
+        # x.flatten(2) 从第三个维度将张量展平，就是让(head,head_dim)->head*head_dim (8,1,16,128) ->(8,1,16*128)
+        # wo 是 （16*128,2048）所以 x (8,1,16*128) @ （16*128,2048）->(8,1,2048)
         x = self.wo(x.flatten(2))
+        # 最后得出x 是 (8,1,2048)
         return x
 
 
