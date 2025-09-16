@@ -619,14 +619,22 @@ class MLA(nn.Module):
             kv = kv.view(bsz, seqlen, self.n_local_heads, self.qk_nope_head_dim + self.v_head_dim)
             # kv 通过最后一个维度，拆分成k中位置无关的部分 k_nope(8,1,16,128), v(8,1,16,64)
             k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-
+            # k_nope (8,1,16,128) 和 k_pe (8,1,1,64) 先广播成(8,1,16,64)，然后合并成k (8,1,16,128+64)
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_local_heads, -1)], dim=-1)
+            # 保存k到 k_cache,根据batch_size 和start_pos 定位保存的位置 (8,1,16,128+64)
             self.k_cache[:bsz, start_pos:end_pos] = k
+            # 保存v到 v_cache (8,1,16,64)
             self.v_cache[:bsz, start_pos:end_pos] = v
+            # 爱因斯坦矩阵加法 q （8，1, 16, 192）,k (8,1,16,128+64) -> (8,1,16,1) 作为128+64作为位置无关和位置编码的embedding,被用来计算相关度
+            # scores  (8,1,16,1) 再乘以softmax_scale
             scores = torch.einsum("bshd,bthd->bsht", q, self.k_cache[:bsz, :end_pos]) * self.softmax_scale
         else:
-            wkv_b = self.wkv_b.weight if self.wkv_b.scale is None else weight_dequant(self.wkv_b.weight, self.wkv_b.scale, block_size) 
+            # 如果wkv_b.weight不需要缩放，则直接使用 （16*(192+64),512）,否则通过weight_dequant进行分块缩放，形状不变（16*(192+64),512）
+            # weight矩阵是（out_feature,in_feature），正好和初始化的传参相反
+            wkv_b = self.wkv_b.weight if self.wkv_b.scale is None else weight_dequant(self.wkv_b.weight, self.wkv_b.scale, block_size)
+            # 对wkv_b做view ,变成（16，192+64，512）
             wkv_b = wkv_b.view(self.n_local_heads, -1, self.kv_lora_rank)
+            
             q_nope = torch.einsum("bshd,hdc->bshc", q_nope, wkv_b[:, :self.qk_nope_head_dim])
             self.kv_cache[:bsz, start_pos:end_pos] = self.kv_norm(kv)
             self.pe_cache[:bsz, start_pos:end_pos] = k_pe.squeeze(2)
