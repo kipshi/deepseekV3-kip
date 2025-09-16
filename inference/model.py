@@ -625,22 +625,34 @@ class MLA(nn.Module):
             self.k_cache[:bsz, start_pos:end_pos] = k
             # 保存v到 v_cache (8,1,16,64)
             self.v_cache[:bsz, start_pos:end_pos] = v
-            # 爱因斯坦矩阵加法 q （8，1, 16, 192）,k (8,1,16,128+64) -> (8,1,16,1) 作为128+64作为位置无关和位置编码的embedding,被用来计算相关度
-            # scores  (8,1,16,1) 再乘以softmax_scale
+            # 爱因斯坦矩阵加法 q （8，1, 16, 192）,k_cache (8,n,16,128+64) -> (8,1,16,n)
+            # 作为128+64作为位置无关和位置编码的embedding,被用来计算相关度
+            # k_cache 取出之前计算出来的所有sequence的key, 所以是n，不是1
+            # scores  (8,1,16,n) 再乘以softmax_scale
             scores = torch.einsum("bshd,bthd->bsht", q, self.k_cache[:bsz, :end_pos]) * self.softmax_scale
         else:
-            # 如果wkv_b.weight不需要缩放，则直接使用 （16*(192+64),512）,否则通过weight_dequant进行分块缩放，形状不变（16*(192+64),512）
+            # 如果wkv_b.weight不需要缩放，则直接使用 （16*(128+64),512）,否则通过weight_dequant进行分块缩放，形状不变（16*(192+64),512）
             # weight矩阵是（out_feature,in_feature），正好和初始化的传参相反
             wkv_b = self.wkv_b.weight if self.wkv_b.scale is None else weight_dequant(self.wkv_b.weight, self.wkv_b.scale, block_size)
-            # 对wkv_b做view ,变成（16，192+64，512）
+            # 对wkv_b做view ,变成（16，128+64，512）
             wkv_b = wkv_b.view(self.n_local_heads, -1, self.kv_lora_rank)
-            
+            # 爱因斯坦矩阵加法 q_nope (8，1, 16, 128) wkv_b[:,:self.qk_nope_head_dim] 对第二个维度做了截断，所以是 (16,128,512)
+            # q_nope = (8，1, 16, 128) , (16,128,512) -> (8,1,16,512) 与位置无关的embedding维度被消去了
             q_nope = torch.einsum("bshd,hdc->bshc", q_nope, wkv_b[:, :self.qk_nope_head_dim])
+            # 保存kv (8,1,512) 到kv_cache对应的位置
             self.kv_cache[:bsz, start_pos:end_pos] = self.kv_norm(kv)
+            # k_pe是旋转位置编码的k (8,1,1,64) 先压缩第三个维度，变成(8,1,64),然后保存到pe_cache
             self.pe_cache[:bsz, start_pos:end_pos] = k_pe.squeeze(2)
+            # q_nope (8,1,16,512) 和 kv_cache (8,n,512) 做爱因斯坦加法，生成（8，1，16，n）这个是位置无关的部分
+            # q_pe (8，1，16，64) 和 pe_cache （8,n,64）做爱因斯坦加法, 生成（8，1，16，n) 这个是旋转位置编码的部分
+            # 两个矩阵相加，还是（8，1，16，n）然后乘缩放因子，得到(8,1,16,n)
             scores = (torch.einsum("bshc,btc->bsht", q_nope, self.kv_cache[:bsz, :end_pos]) +
                       torch.einsum("bshr,btr->bsht", q_pe, self.pe_cache[:bsz, :end_pos])) * self.softmax_scale
+            # 从上面的naive 模式和absorb模式看，最终生成的相关性矩阵都是 (8,1,16,n)，n为当前的序列化长度
+            # 区别是naive 模式是把k,v完全计算并保存的，absorb模式把kv降秩后保存，所以节约了gpu显存
+            # 在absorb模式下，query先与wkv_b矩阵做乘法，相当于对query做了升秩，然后和做了降秩的kv相乘，效果和naive这种先对kv降秩再升秩的效果是一样的
         if mask is not None:
+            
             scores += mask.unsqueeze(1)
         scores = scores.softmax(dim=-1, dtype=torch.float32).type_as(x)
         if attn_impl == "naive":
