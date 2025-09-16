@@ -556,15 +556,23 @@ class MLA(nn.Module):
         self.wo = RowParallelLinear(self.n_heads * self.v_head_dim, self.dim)
         # 缩放因子 =  1 / sqrt(self.qk_head_dim)
         self.softmax_scale = self.qk_head_dim ** -0.5
+        # 如果序列长度大于原始序列长度
         if args.max_seq_len > args.original_seq_len:
+            # 调整旋转角度 mscale = 0.1 * 1 * log(40) +1 ,这样当freqs = freqs / mscale时，会让旋转频率变慢
             mscale = 0.1 * args.mscale * math.log(args.rope_factor) + 1.0
+            # softmax_scale变大
             self.softmax_scale = self.softmax_scale * mscale * mscale
 
         if attn_impl == "naive":
+            # k,v 都要缓存起来，persistent=false表示保存在内存中，（batch_size, seq_len, heads, head_dim）-> (8,16384,16,192) -> 4亿个数字
+            # 如果是float32,占据1.6G内存
             self.register_buffer("k_cache", torch.zeros(args.max_batch_size, args.max_seq_len, self.n_local_heads, self.qk_head_dim), persistent=False)
+            # (8,16384,16,128) -> 1G内存
             self.register_buffer("v_cache", torch.zeros(args.max_batch_size, args.max_seq_len, self.n_local_heads, self.v_head_dim), persistent=False)
         else:
+            # absorb模式下，（8，16384，512）->0.67亿数据 相比4亿数据，减少了85%内存
             self.register_buffer("kv_cache", torch.zeros(args.max_batch_size, args.max_seq_len, self.kv_lora_rank), persistent=False)
+            # (8,16384,64)->0.08亿数据
             self.register_buffer("pe_cache", torch.zeros(args.max_batch_size, args.max_seq_len, self.qk_rope_head_dim), persistent=False)
 
     def forward(self, x: torch.Tensor, start_pos: int, freqs_cis: torch.Tensor, mask: Optional[torch.Tensor]):
@@ -580,23 +588,38 @@ class MLA(nn.Module):
         Returns:
             torch.Tensor: Output tensor with the same shape as the input.
         """
+        # 取出 batch,当前sequence_length
         bsz, seqlen, _ = x.size()
+        # 结束位置 = 起始位置+seqlen, 在传入prompt之后，字符是一个一个输入的，所以seqlen=1
         end_pos = start_pos + seqlen
         if self.q_lora_rank == 0:
+            # 如果query不进行低秩分解，直接生成query矩阵
             q = self.wq(x)
         else:
+            # 否则先经过wq_a,均方根归一化后再经过wq_b
             q = self.wq_b(self.q_norm(self.wq_a(x)))
+        # query 整形 （8，seqlen, 16, 192）
         q = q.view(bsz, seqlen, self.n_local_heads, self.qk_head_dim)
+        # 按最后一个维度拆分成两个张量，位置无关的q_nope （8，1, 16, 128）,需要位置编码的 q_pe（8，1, 16, 64）
         q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        # 对q_pe进行旋转位置编码，结果还是（8，1, 16, 64）
         q_pe = apply_rotary_emb(q_pe, freqs_cis)
+        # 生成kv矩阵 (8,1,512+64)
         kv = self.wkv_a(x)
+        # 按最后一个维度拆分成位置无关的矩阵kv (8,1,512) 和需要旋转位置编码的矩阵 k_pe(8,1,64)
         kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        # 对k_pe进行编码,结果还是(8,1,64)，k_pe在第三个维度要插入一个新维度，所以最后结果是(8,1,1,64)
         k_pe = apply_rotary_emb(k_pe.unsqueeze(2), freqs_cis)
         if attn_impl == "naive":
+            # q_nope,q_pe 在最后一个维度做cat ,结果还是(8,1,16,128+64)
             q = torch.cat([q_nope, q_pe], dim=-1)
+            # kv (8,1,512)先经过归一化kv_norm，保持（8，1，512），然后经过wkv_b(512，16*(128+64)),最后结果是 (8，1，16*(128+64))
             kv = self.wkv_b(self.kv_norm(kv))
+            # kv 通过view 操作,增加一个维度，由 (8，1，16*(128+64)) ，变成(8,1,16,(128+64))
             kv = kv.view(bsz, seqlen, self.n_local_heads, self.qk_nope_head_dim + self.v_head_dim)
+            # kv 通过最后一个维度，拆分成k中位置无关的部分 k_nope(8,1,16,128), v(8,1,16,64)
             k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_local_heads, -1)], dim=-1)
             self.k_cache[:bsz, start_pos:end_pos] = k
             self.v_cache[:bsz, start_pos:end_pos] = v
