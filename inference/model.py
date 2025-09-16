@@ -516,26 +516,45 @@ class MLA(nn.Module):
     """
     def __init__(self, args: ModelArgs):
         super().__init__()
+        # embedding 的维度，默认2048
         self.dim = args.dim
+        # 注意力头数量，默认16
         self.n_heads = args.n_heads
+        # 按照并行度分割注意力头
         self.n_local_heads = args.n_heads // world_size
+        # query 降秩的维度，即 C = A @ B 中 A的列维度和B的行维度，默认为0
         self.q_lora_rank = args.q_lora_rank
+        # k,v 的降秩维度，默认512
         self.kv_lora_rank = args.kv_lora_rank
+        # query和Key中与位置无关的维度数，默认128
         self.qk_nope_head_dim = args.qk_nope_head_dim
+        # query和Key中需要旋转编码的维度数，默认64
         self.qk_rope_head_dim = args.qk_rope_head_dim
+        # 每一个注意力头要处理的维度数，128+64 = 192
         self.qk_head_dim = args.qk_nope_head_dim + args.qk_rope_head_dim
+        # value要处理的维度数，默认128
         self.v_head_dim = args.v_head_dim
 
         if self.q_lora_rank == 0:
+            # 如果query的权重矩阵不需要降秩，只需要初始化一个矩阵，（2048，16*192）
             self.wq = ColumnParallelLinear(self.dim, self.n_heads * self.qk_head_dim)
         else:
+            # 先初始化一个线性层（2048，lora_rank）
             self.wq_a = Linear(self.dim, self.q_lora_rank)
+            # 初始化一个均方根归一化，输入输出均为lora_rank
             self.q_norm = RMSNorm(self.q_lora_rank)
+            # 最后初始化一个列分割的线性层（lora_rank, 16*192）
+            # 相当于把 （2048，16*192）矩阵转成了 （2048，lora_rank）@ （lora_rank, 16*192）
             self.wq_b = ColumnParallelLinear(self.q_lora_rank, self.n_heads * self.qk_head_dim)
+        # 初始化k,v的降秩矩阵A (2048, 512+64)
         self.wkv_a = Linear(self.dim, self.kv_lora_rank + self.qk_rope_head_dim)
+        # 初始化均方根归一化层, 输入输出均为512
         self.kv_norm = RMSNorm(self.kv_lora_rank)
+        # 初始化k,v的降秩矩阵B (512,16*(128+64))
         self.wkv_b = ColumnParallelLinear(self.kv_lora_rank, self.n_heads * (self.qk_nope_head_dim + self.v_head_dim))
+        # 输出的线性层，（16*128,2048）
         self.wo = RowParallelLinear(self.n_heads * self.v_head_dim, self.dim)
+        # 缩放因子 =  1 / sqrt(self.qk_head_dim)
         self.softmax_scale = self.qk_head_dim ** -0.5
         if args.max_seq_len > args.original_seq_len:
             mscale = 0.1 * args.mscale * math.log(args.rope_factor) + 1.0
@@ -874,6 +893,7 @@ class Transformer(nn.Module):
         self.register_buffer("freqs_cis", precompute_freqs_cis(args), persistent=False)
 
     @torch.inference_mode()
+    # 推理模式，不需要保存梯度
     def forward(self, tokens: torch.Tensor, start_pos: int = 0):
         """
         Forward pass for the Transformer model.
