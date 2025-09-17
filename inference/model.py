@@ -871,16 +871,27 @@ class MoE(nn.Module):
             args (ModelArgs): Model arguments containing MoE parameters.
         """
         super().__init__()
+        # embedding维度，默认2048
         self.dim = args.dim
+        # 专家数量需要被并行度整除
         assert args.n_routed_experts % world_size == 0, f"Number of experts must be divisible by world size (world_size={world_size})"
+        # 默认64个专家
         self.n_routed_experts = args.n_routed_experts
+        # 本地专家数量 = 64/并行度
         self.n_local_experts = args.n_routed_experts // world_size
+        # 激活的专家数量，默认6
         self.n_activated_experts = args.n_activated_experts
+        # 本地专家网络的起始索引
         self.experts_start_idx = rank * self.n_local_experts
+        # 本地专家网络的结束索引
         self.experts_end_idx = self.experts_start_idx + self.n_local_experts
+        # 初始化门网络，判断哪些专家会被激活
         self.gate = Gate(args)
+        # 初始化本地专家网络，根据索引 experts_start_idx 和 experts_end_idx
+        # 每个专家网络，输入维度 2048，输出维度 2048, 中间维度1408
         self.experts = nn.ModuleList([Expert(args.dim, args.moe_inter_dim) if self.experts_start_idx <= i < self.experts_end_idx else None
                                       for i in range(self.n_routed_experts)])
+        # 共享专家网络，也是一个多层感知机，输入维度 2048，输出维度 2048，中间维度 2*1408
         self.shared_experts = MLP(args.dim, args.n_shared_experts * args.moe_inter_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -893,20 +904,36 @@ class MoE(nn.Module):
         Returns:
             torch.Tensor: Output tensor after expert routing and computation.
         """
+        # 获取 x 的维度，默认(8,1,2048)
         shape = x.size()
+        # x 重塑为二维张量 (8,2048)，相当于squeeze(1)
         x = x.view(-1, self.dim)
+        # 通过gate(x)，得出 weights (8,6), indices (8,6)
         weights, indices = self.gate(x)
+        # 初始化一个空张量y (8,2048)
         y = torch.zeros_like(x)
+        # indices.flatten() 将indice展平成一维 （8，6）-> (48)
+        # bincount(**) 统计这个一维张量中每个值出现的次数，tolist转化成list
         counts = torch.bincount(indices.flatten(), minlength=self.n_routed_experts).tolist()
         for i in range(self.experts_start_idx, self.experts_end_idx):
+            # 如果counts[i]==0表示，这个专家网络没有被调用，直接略过
             if counts[i] == 0:
                 continue
+            # 选择专家网络
             expert = self.experts[i]
+            # indices == i 对indices逐元素比较，生成布尔张量
+            # torch.where(indices == i) 找出indices中值等于i的所有元素的索引，idx是第一个维度，top是第二个维度
             idx, top = torch.where(indices == i)
+            # expert(x[idx]) 从 x (8,2048)中取出对应的张量（n，2048），通过expert后，维度不变（n，2048）
+            # weights[idx, top, None] 是从idx,top中获取一个标量权重,所以weights[idx, top]获取后得到一个(n)的张量， None是扩展一个维度 （n,1）
+            # y[idx] +=（n，2048）*（n, 1）-> (n,2048) 因为x的每一行有可能被不止一个专家处理过，所以要用累加到y[idx]
             y[idx] += expert(x[idx]) * weights[idx, top, None]
+        # 通过共享专家 （8，2048）-> (8,2048)
         z = self.shared_experts(x)
         if world_size > 1:
+            # 对所有的y做规约操作，最终结果还是y （8,2048）
             dist.all_reduce(y)
+        # y和z 逐元素相加->(8,2048),view 之后变成（8，1，2048）
         return (y + z).view(shape)
 
 
@@ -929,9 +956,13 @@ class Block(nn.Module):
             args (ModelArgs): Model arguments containing block parameters.
         """
         super().__init__()
+        # 先初始化多注意头网络
         self.attn = MLA(args)
+        # n_dense_layers 默认为1，如果是第一层就用全连接层，如果是第一层之后的都用专家层
         self.ffn = MLP(args.dim, args.inter_dim) if layer_id < args.n_dense_layers else MoE(args)
+        # 多注意力头的均方根归一化层，输入，输出都是dim=2048
         self.attn_norm = RMSNorm(args.dim)
+        # 全连接/moe的均方根归一化层
         self.ffn_norm = RMSNorm(args.dim)
 
     def forward(self, x: torch.Tensor, start_pos: int, freqs_cis: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
@@ -947,7 +978,9 @@ class Block(nn.Module):
         Returns:
             torch.Tensor: Output tensor after block computation.
         """
+        # resnet 残差网络，x先经过归一化层，然后经过多注意力网络，再和自己相加
         x = x + self.attn(self.attn_norm(x), start_pos, freqs_cis, mask)
+        # x先经过归一化，再经过ffn,再和自己相加
         x = x + self.ffn(self.ffn_norm(x))
         return x
 
@@ -972,17 +1005,26 @@ class Transformer(nn.Module):
             args (ModelArgs): Model arguments containing transformer parameters.
         """
         global world_size, rank
+        # 并行度
         world_size = dist.get_world_size() if dist.is_initialized() else 1
+        # 当前gpu的序号
         rank = dist.get_rank() if dist.is_initialized() else 0
+        # e4m3fn,表示4个数字位，3个指数位
         Linear.dtype = torch.float8_e4m3fn if args.dtype == "fp8" else torch.bfloat16
         super().__init__()
+        # 最长seq_len,默认16384
         self.max_seq_len = args.max_seq_len
+        # 初始化embedding (102400,2048)
         self.embed = ParallelEmbedding(args.vocab_size, args.dim)
         self.layers = torch.nn.ModuleList()
         for layer_id in range(args.n_layers):
+            # 初始化27层神经网络
             self.layers.append(Block(layer_id, args))
+        # 均方根归一化层
         self.norm = RMSNorm(args.dim)
+        # 反embedding层，按输出维度分割在gpu上
         self.head = ColumnParallelLinear(args.dim, args.vocab_size, dtype=torch.get_default_dtype())
+        # precompute_freqs_cis 预计算位置坐标，然后注册到gpu内存
         self.register_buffer("freqs_cis", precompute_freqs_cis(args), persistent=False)
 
     @torch.inference_mode()
@@ -998,19 +1040,31 @@ class Transformer(nn.Module):
         Returns:
             torch.Tensor: Logits tensor of shape (batch_size, vocab_size).
         """
+        # 当前序列长度 token->(8,n)
         seqlen = tokens.size(1)
+        # 先做embedding,h->(8,s,2048)
         h = self.embed(tokens)
+        # 获取计算出来的旋转坐标序列
         freqs_cis = self.freqs_cis[start_pos:start_pos+seqlen]
         mask = None
         if seqlen > 1:
+            # 如果是预加载prompt,生成上三角矩阵mask
             mask = torch.full((seqlen, seqlen), float("-inf"), device=tokens.device).triu_(1)
         for layer in self.layers:
+            # 神经网逐层计算
             h = layer(h, start_pos, freqs_cis, mask)
+        # 归一化后取最后一个值 (8,1,2048)
         h = self.norm(h)[:, -1]
+        # 反embedding,获取token对应的vocabulary (8,1,102400)
         logits = self.head(h)
+        # 如果并行度>1
+        # 需要把所有gpu上的logits聚合起来
         if world_size > 1:
+            # 初始化一个张量的list,每个张量都是 (8,1,102400/n)
             all_logits = [torch.empty_like(logits) for _ in range(world_size)]
+            # all_gather是把所有gpu上的logits聚合到all_logits上
             dist.all_gather(all_logits, logits)
+            # 把logits中的张量序列按照最后一个维度拼接 n个(8,1,102400/n) 拼接成 (8,1,102400）
             logits = torch.cat(all_logits, dim=-1)
         return logits
 
