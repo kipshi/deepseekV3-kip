@@ -673,6 +673,7 @@ class MLA(nn.Module):
         return x
 
 
+# multi-layer perceptron 多层感知机，其实就是线性层
 class MLP(nn.Module):
     """
     Multi-Layer Perceptron (MLP) used as a feed-forward layer.
@@ -691,8 +692,11 @@ class MLP(nn.Module):
             inter_dim (int): Hidden layer dimensionality.
         """
         super().__init__()
+        # 按输出分割到不同gpu的线性层，输入dim, 输出是中间维度 inter_dim
         self.w1 = ColumnParallelLinear(dim, inter_dim)
+        # 按输入分割到不同gpu的线性层, 输入中间维度 inter_dim, 输出是dim
         self.w2 = RowParallelLinear(inter_dim, dim)
+        # 按输出分割到不同gpu的线性层, 输入dim, 输出是中间维度 inter_dim
         self.w3 = ColumnParallelLinear(dim, inter_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -705,9 +709,16 @@ class MLP(nn.Module):
         Returns:
             torch.Tensor: Output tensor after MLP computation.
         """
+        # 假设中间维度是3072
+        # x ->w1(x), (8,1,2048)-> (8,1,3072)
+        # F.silu 是整流函数，过滤掉一部分负值，所以还是(8,1,3072)
+        # x ->w3(x)，同理 (8,1,2048)-> (8,1,3072)
+        # F.silu(self.w1(x)) * self.w3(x)， 两个(8,1,3072) 做点积，还是(8,1,3072)，其中F.silu(self.w1(x)) 被作为门控函数，因为silu导致一部分负值数据变成0，与0相乘后还是0
+        # w2(***) (8,1,3072) ->  (8,1,2048) 维度不变
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
+# 混合专家模式前的门控网络
 class Gate(nn.Module):
     """
     Gating mechanism for routing inputs in a mixture-of-experts (MoE) model.
@@ -730,13 +741,21 @@ class Gate(nn.Module):
             args (ModelArgs): Model arguments containing gating parameters.
         """
         super().__init__()
+        # embedding维度，默认2048
         self.dim = args.dim
+        # 激活的专家网络数量，默认6
         self.topk = args.n_activated_experts
+        # 专家网络组的数量，默认1
         self.n_groups = args.n_expert_groups
+        # 激活的专家网络组的数量，默认1
         self.topk_groups = args.n_limited_groups
+        # 激活函数，默认softmax, 可以把输出概率化
         self.score_func = args.score_func
+        # 缩放因子，默认1
         self.route_scale = args.route_scale
+        # 权重矩阵 （64，2048），因为一般是x.w^T, 所以输入为2048，输出是64(专家网络数)
         self.weight = nn.Parameter(torch.empty(args.n_routed_experts, args.dim))
+        # 偏置量，(64) 的张量
         self.bias = nn.Parameter(torch.empty(args.n_routed_experts)) if self.dim == 7168 else None
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -749,31 +768,52 @@ class Gate(nn.Module):
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: Routing weights and selected expert indices.
         """
+        # x 假设为(8,2048) 经过 linear层之后变为 (8,64) ，因为weight^T 是（2048，64）
         scores = linear(x, self.weight)
         if self.score_func == "softmax":
+            # 对最后一个维度进行softmax, 还是 (8,64)
             scores = scores.softmax(dim=-1, dtype=torch.float32)
         else:
+            # 和softmax类似，把输出压缩到（0，1）之间，所以还是 (8,64)
             scores = scores.sigmoid()
+        # 先保存scores 到 original_scores
         original_scores = scores
         if self.bias is not None:
+            # 如果偏移不为0，把偏移加上去 （8，64）+（64）->(8,64), 偏移张量会自动广播到其他维度
             scores = scores + self.bias
         if self.n_groups > 1:
+            # 如果专家组数量大于1，要改变scores （8，64）-> (8,n,64/n)
             scores = scores.view(x.size(0), self.n_groups, -1)
             if self.bias is None:
+                # amax是arrayMax,获取指定轴的最大值，所以 （8，n, 64/n）->(8,n)，amax会消除最后一个维度，保留最大值
                 group_scores = scores.amax(dim=-1)
             else:
+                # topk(2, dim=-1)返回最后一个维度的两个最大值和索引， topk(2, dim=-1)[0]取最大值，忽略索引，所以（8，n, 64/n）->(8,n,2)
+                # sum(dim=-1) 按最后一个维度相加 (8,n,2)->(8,n)，sum会消除最后一个维度，保留求和的结果
                 group_scores = scores.topk(2, dim=-1)[0].sum(dim=-1)
+            # topk(k,dim=-1)会从最后一个维度中取k个最大值和索引，topk(k,dim=-1)[1]是忽略值，只取索引
+            # (8,n)->(8,k)
             indices = group_scores.topk(self.topk_groups, dim=-1)[1]
+            # scores.new_ones(x.size(0), self.n_groups, dtype=bool) 生成一个 (8,n)且元素都是True的矩阵
+            # scatter_(1, indices, False) 是把（8，n）的矩阵按照indices(8,k)对应位置处的值改成false
             mask = scores.new_ones(x.size(0), self.n_groups, dtype=bool).scatter_(1, indices, False)
+            # mask.unsqueeze(-1) mask 增加一个维度 （8，n）->(8,n,1) 这样和 scores的维度(8,n,64/n) 匹配，可以进行广播
+            # masked_fill_(mask.unsqueeze(-1), float("-inf")) 如果mask对应的位置为True, 则 scores对应的位置改为 -inf(无效值)
+            # flatten(1) 对scores后两个维度进行打平，(8,n,64/n)->(8,64)
             scores = scores.masked_fill_(mask.unsqueeze(-1), float("-inf")).flatten(1)
+        # scores取前topk=6的索引 (8,64) -> (8,6)
         indices = torch.topk(scores, self.topk, dim=-1)[1]
+        # original_scores 按照indices提取元素，输出和indices一样，所以weights:(8,64) -> (8,6)
         weights = original_scores.gather(1, indices)
         if self.score_func == "sigmoid":
+            # 对 weights进行归一化 (8,6)->(8,6)
             weights /= weights.sum(dim=-1, keepdim=True)
+        # weights 乘以缩放因子 (8,6)->(8,6)
         weights *= self.route_scale
+        # 返回 weights 和 indices
         return weights.type_as(x), indices
 
-
+# 专家网络，本身也是多层感知机，和MLP结构完全一样，但是不需要分割到多个gpu，所以不需要ColumnParallelLinear或者RowParallelLinear，只需要Linear
 class Expert(nn.Module):
     """
     Expert layer for Mixture-of-Experts (MoE) models.
@@ -806,6 +846,7 @@ class Expert(nn.Module):
         Returns:
             torch.Tensor: Output tensor after expert computation.
         """
+        # 过程和 MLP 完全一致
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
